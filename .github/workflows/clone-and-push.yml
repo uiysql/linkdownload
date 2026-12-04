@@ -1,0 +1,101 @@
+name: Download Audio (Append & Auto-Compress)
+
+on:
+  workflow_dispatch:
+    inputs:
+      audio_url:
+        description: '音频直链 或 网页链接 (支持 B站/YouTube/播客网页等)'
+        required: true
+        type: string
+      file_name:
+        description: '自定义文件名 (可选，无需后缀；留空则自动提取网页标题或原文件名)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  download-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. 检出当前仓库 (保留历史音频与工作流)
+        uses: actions/checkout@v4
+        with:
+          path: current_repo
+
+      - name: 2. 安装下载与转码工具 (yt-dlp & ffmpeg)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-pip
+          pip install -U yt-dlp
+
+      - name: 3. 智能解析下载并处理大文件
+        env:
+          URL: ${{ github.event.inputs.audio_url }}
+          CUSTOM_NAME: ${{ github.event.inputs.file_name }}
+        run: |
+          mkdir -p temp_repo download_tmp
+          
+          # 【追加模式】保留旧音频与工作流
+          cp -r current_repo/. temp_repo/
+          rm -rf temp_repo/.git
+
+          cd download_tmp
+          
+          # 提取域名作为 Referer，绕过常见的 CDN 防盗链 (412/403)
+          DOMAIN=$(echo "$URL" | awk -F/ '{print $1"//"$3"/"}')
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+          # 优先尝试用 yt-dlp 解析，失败则使用带完整请求头的 curl 下载
+          if [ -n "$CUSTOM_NAME" ]; then
+            yt-dlp --user-agent "$UA" --referer "$DOMAIN" -x --audio-format mp3 --audio-quality 0 -o "${CUSTOM_NAME}.%(ext)s" "$URL" || \
+            curl -fL -A "$UA" -e "$DOMAIN" -H "Accept: */*" "$URL" -o "${CUSTOM_NAME}.mp3"
+          else
+            yt-dlp --user-agent "$UA" --referer "$DOMAIN" -x --audio-format mp3 --audio-quality 0 -o "%(title)s.%(ext)s" "$URL" || {
+              CLEAN_NAME=$(basename "${URL%%\?*}")
+              if [ -z "$CLEAN_NAME" ] || [[ "$CLEAN_NAME" != *.* ]]; then
+                CLEAN_NAME="audio_$(date +%Y%m%d_%H%M%S).mp3"
+              fi
+              curl -fL -A "$UA" -e "$DOMAIN" -H "Accept: */*" "$URL" -o "$CLEAN_NAME"
+            }
+          fi
+
+          # 检查文件大小，超过 95MB 自动压缩
+          MAX_SIZE=$((95 * 1024 * 1024))
+          for file in *; do
+            [ -f "$file" ] || continue
+            FILE_SIZE=$(stat -c%s "$file")
+            
+            if [ "$FILE_SIZE" -gt "$MAX_SIZE" ]; then
+              echo "文件 $file 大小 ($FILE_SIZE 字节) 超过 95MB，正在压缩..."
+              DURATION=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$file" | cut -d. -f1)
+              if [ -n "$DURATION" ] && [ "$DURATION" -gt 0 ]; then
+                TARGET_BITRATE=$(( (90 * 8192) / DURATION ))
+                [ "$TARGET_BITRATE" -gt 128 ] && TARGET_BITRATE=128
+                [ "$TARGET_BITRATE" -lt 32 ] && TARGET_BITRATE=32
+              else
+                TARGET_BITRATE=64
+              fi
+              
+              COMPRESSED_NAME="compressed_${file%.*}.mp3"
+              ffmpeg -y -i "$file" -b:a "${TARGET_BITRATE}k" -ac 1 "$COMPRESSED_NAME"
+              rm -f "$file"
+              mv "$COMPRESSED_NAME" "../temp_repo/${file%.*}.mp3"
+            else
+              mv "$file" "../temp_repo/"
+            fi
+          done
+
+      - name: 4. 重新初始化仓库并强制推送
+        working-directory: ./temp_repo
+        run: |
+          git init -b main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          
+          git add .
+          git commit -m "chore: append audio from ${{ github.event.inputs.audio_url }}"
+          
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push -u origin main --force

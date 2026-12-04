@@ -1,0 +1,133 @@
+name: Download Video (Append & Auto-Compress)
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: '视频直链 或 网页链接 (支持 B站/YouTube/抖音网页等)'
+        required: true
+        type: string
+      file_name:
+        description: '自定义文件名 (可选，无需后缀；留空则自动提取网页标题)'
+        required: false
+        type: string
+      max_height:
+        description: '最高清晰度限制 (可选，填 720 或 480 可减小体积；留空默认最佳画质)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  download-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. 检出当前仓库 (保留历史文件与工作流)
+        uses: actions/checkout@v4
+        with:
+          path: current_repo
+
+      - name: 2. 安装/更新 yt-dlp
+        run: pip install -q -U yt-dlp
+
+      - name: 3. 智能解析下载视频并自动压缩大文件
+        env:
+          RAW_URL: ${{ github.event.inputs.video_url }}
+          CUSTOM_NAME: ${{ github.event.inputs.file_name }}
+          MAX_HEIGHT: ${{ github.event.inputs.max_height }}
+          BILI_COOKIE: ${{ secrets.BILI_COOKIE }}
+        run: |
+          mkdir -p temp_repo download_tmp
+          
+          # 【追加模式】保留旧文件与工作流
+          cp -r current_repo/. temp_repo/
+          rm -rf temp_repo/.git
+
+          cd download_tmp
+          
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+
+          # 自动还原短链接 (如 bili2233.cn / b23.tv) 并清理追踪参数
+          REAL_URL=$(curl -Ls -o /dev/null -w %{url_effective} -A "$UA" "$RAW_URL")
+          # CLEAN_URL="${REAL_URL%%\?*}"
+          CLEAN_URL="$REAL_URL"
+          # echo "解析后的真实链接: $CLEAN_URL"
+
+          # 自动适配 Referer
+          if [[ "$CLEAN_URL" == *"bilibili.com"* ]]; then
+            REFERER="https://bilibili.com"
+          else
+            REFERER=$(echo "$CLEAN_URL" | awk -F/ '{print $1"//"$3"/"}')
+          fi
+
+          # 读取 B 站 Cookie（如已配置）
+          COOKIE_ARG=""
+          if [ -n "$BILI_COOKIE" ]; then
+            echo "$BILI_COOKIE" > cookies.txt
+            COOKIE_ARG="--cookies cookies.txt"
+          fi
+
+          # 设置画质选择规则（合并最佳视频流与音频流为 mp4）
+          if [ -n "$MAX_HEIGHT" ]; then
+            FORMAT_ARG="bestvideo[height<=${MAX_HEIGHT}]+bestaudio/best[height<=${MAX_HEIGHT}]/best"
+          else
+            FORMAT_ARG="bestvideo+bestaudio/best"
+          fi
+
+          # 执行视频下载并封装为 mp4
+          if [ -n "$CUSTOM_NAME" ]; then
+            yt-dlp $COOKIE_ARG --user-agent "$UA" --referer "$REFERER" -f "$FORMAT_ARG" --merge-output-format mp4 -o "${CUSTOM_NAME}.%(ext)s" "$CLEAN_URL" || \
+            curl -fL -A "$UA" -e "$REFERER" -H "Accept: */*" "$CLEAN_URL" -o "${CUSTOM_NAME}.mp4"
+          else
+            yt-dlp $COOKIE_ARG --user-agent "$UA" --referer "$REFERER" -f "$FORMAT_ARG" --merge-output-format mp4 -o "%(title)s.%(ext)s" "$CLEAN_URL" || {
+              CLEAN_NAME=$(basename "$CLEAN_URL")
+              if [ -z "$CLEAN_NAME" ] || [[ "$CLEAN_NAME" != *.* ]]; then
+                CLEAN_NAME="video_$(date +%Y%m%d_%H%M%S).mp4"
+              fi
+              curl -fL -A "$UA" -e "$REFERER" -H "Accept: */*" "$CLEAN_URL" -o "$CLEAN_NAME"
+            }
+          fi
+
+          # 检查视频文件大小，超过 95MB 自动按时长反推码率压制为 H.264 MP4
+          MAX_SIZE=$((95 * 1024 * 1024))
+          for file in *; do
+            [ -f "$file" ] || continue
+            [[ "$file" == "cookies.txt" ]] && continue
+            FILE_SIZE=$(stat -c%s "$file")
+            
+            if [ "$FILE_SIZE" -gt "$MAX_SIZE" ]; then
+              echo "视频 $file 大小 ($FILE_SIZE 字节) 超过 95MB，正在压缩..."
+              DURATION=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$file" | cut -d. -f1)
+              
+              if [ -n "$DURATION" ] && [ "$DURATION" -gt 0 ]; then
+                # 目标总体积按 88MB 计算 (88 * 8192 kbps)，扣除 96kbps 音频后得到视频码率
+                TOTAL_BITRATE=$(( (88 * 8192) / DURATION ))
+                VIDEO_BITRATE=$(( TOTAL_BITRATE - 96 ))
+                [ "$VIDEO_BITRATE" -lt 150 ] && VIDEO_BITRATE=150
+              else
+                VIDEO_BITRATE=800
+              fi
+              
+              COMPRESSED_NAME="compressed_${file%.*}.mp4"
+              # 使用 libx264 压制，并将分辨率缩放至不超过 720p 以保证画面清晰不糊
+              ffmpeg -y -i "$file" -vf "scale='min(1280,iw)':-2" -c:v libx264 -b:v "${VIDEO_BITRATE}k" -preset veryfast -c:a aac -b:a 96k -movflags +faststart "$COMPRESSED_NAME"
+              rm -f "$file"
+              mv "$COMPRESSED_NAME" "../temp_repo/${file%.*}.mp4"
+            else
+              mv "$file" "../temp_repo/"
+            fi
+          done
+
+      - name: 4. 重新初始化仓库并强制推送
+        working-directory: ./temp_repo
+        run: |
+          git init -b main
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          
+          git add .
+          git commit -m "chore: append video"
+          
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push -u origin main --force
